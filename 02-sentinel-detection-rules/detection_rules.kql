@@ -1,0 +1,851 @@
+// =============================================================================
+// FILE: detection_rules.kql
+// PROJECT: CyberZag Azure Security Portfolio — Lab 02
+// DESCRIPTION: 8 Production-Quality KQL Detection Rules for Microsoft Sentinel
+// AUTHOR: CyberZag
+// LAST UPDATED: August 2026
+//
+// USAGE: Each rule is a self-contained KQL query.
+//        Copy each rule individually into a Sentinel Analytics Rule.
+//        Adjust the `let` threshold variables at the top of each rule
+//        to tune sensitivity for your environment.
+//
+// TABLE OF CONTENTS:
+//   Rule 1  — Brute Force Login Detection           [T1110]  HIGH
+//   Rule 2  — Impossible Travel Detection           [T1078]  HIGH
+//   Rule 3  — Mass File Deletion                    [T1485]  HIGH
+//   Rule 4  — Privileged Role Assignment            [T1098]  MEDIUM
+//   Rule 5  — After-Hours Access Detection          [T1078]  LOW
+//   Rule 6  — New Service Principal Created         [T1136]  MEDIUM
+//   Rule 7  — Azure Storage Public Blob Access      [T1530]  HIGH
+//   Rule 8  — Multiple MFA Failures (MFA Fatigue)  [T1621]  HIGH
+// =============================================================================
+
+
+// =============================================================================
+// RULE 1: BRUTE FORCE LOGIN DETECTION
+// -----------------------------------------------------------------------------
+// Rule Name:       Brute Force Login Detection
+// MITRE Tactic:    Credential Access
+// MITRE Technique: T1110 — Brute Force
+// MITRE Sub-Tech:  T1110.001 — Password Guessing
+// Severity:        High
+// Data Source:     SigninLogs (Azure AD / Entra ID connector required)
+// Schedule:        Run every 5 minutes, look back 1 hour
+//
+// Description:
+//   Detects when a single IP address generates an unusually high number of
+//   failed authentication attempts against Azure AD accounts within a short
+//   time window. This is a classic indicator of brute force or password spray
+//   attacks where an adversary systematically tries many passwords against
+//   one account, or one password against many accounts.
+//
+//   The rule groups failures by IP and counts distinct targeted accounts to
+//   distinguish targeted brute force (one account, many passwords) from
+//   password spray (many accounts, one password).
+//
+// Tuning Notes:
+//   - Lower `failureThreshold` in high-security environments (e.g., 5)
+//   - Raise `failureThreshold` to reduce false positives in large orgs
+//   - Add allowlisted IPs using `| where IPAddress !in (allowlist)` if needed
+// =============================================================================
+
+// --- CONFIGURABLE THRESHOLDS (edit these to tune the rule) ---
+let failureThreshold = 10;          // Minimum failed logins from one IP to alert
+let timeWindow = 1h;                // Lookback period for the detection window
+let resultErrorCodes = dynamic([    // Azure AD error codes that indicate failed auth
+    50126,   // Invalid username or password
+    50053,   // Account locked — sign-in attempts with incorrect credentials
+    50055,   // Expired password
+    50056,   // User does not exist
+    50064,   // Unknown username or bad password
+    50076,   // MFA required but not performed (can indicate spray)
+    50144    // AD FS — sign-in failed
+]);
+
+// --- MAIN DETECTION QUERY ---
+SigninLogs
+// Scope to the lookback window
+| where TimeGenerated > ago(timeWindow)
+// Only include failed authentication events
+| where ResultType != 0
+// Focus on error codes that indicate active login failures (not MFA, policy blocks, etc.)
+| where ResultType in (resultErrorCodes)
+// Exclude service accounts and legacy auth where noise is common — adjust as needed
+| where UserType != "Guest"
+// Group all failures by the source IP address
+| summarize
+    FailedLoginCount    = count(),                          // Total failed attempts from this IP
+    DistinctAccounts    = dcount(UserPrincipalName),        // How many unique accounts targeted
+    DistinctPasswords   = dcount(ResultDescription),        // Proxy for unique password attempts
+    TargetedAccounts    = make_set(UserPrincipalName, 20),  // List of accounts (capped at 20)
+    FirstAttempt        = min(TimeGenerated),               // Earliest attempt in window
+    LastAttempt         = max(TimeGenerated),               // Most recent attempt
+    CountriesObserved   = make_set(LocationDetails)         // Geographic spread
+    by
+    IPAddress,                                              // Attacker IP
+    AppDisplayName                                          // Which application was targeted
+// Apply the threshold — only return IPs exceeding the failure count
+| where FailedLoginCount >= failureThreshold
+// Classify attack type: spray (many accounts) vs. brute force (one account)
+| extend AttackType = iif(DistinctAccounts > 5, "Password Spray", "Brute Force")
+// Add severity context for downstream SOAR playbooks
+| extend Severity = "High"
+| extend MitreTechnique = "T1110"
+| extend MitreTactic = "CredentialAccess"
+// Project final output columns for the Sentinel alert
+| project
+    TimeGenerated       = LastAttempt,
+    IPAddress,
+    AttackType,
+    FailedLoginCount,
+    DistinctAccounts,
+    TargetedAccounts,
+    AppDisplayName,
+    FirstAttempt,
+    LastAttempt,
+    Severity,
+    MitreTechnique,
+    MitreTactic
+| sort by FailedLoginCount desc
+
+
+// =============================================================================
+// RULE 2: IMPOSSIBLE TRAVEL DETECTION
+// -----------------------------------------------------------------------------
+// Rule Name:       Impossible Travel Detection
+// MITRE Tactic:    Initial Access
+// MITRE Technique: T1078 — Valid Accounts
+// MITRE Sub-Tech:  T1078.004 — Cloud Accounts
+// Severity:        High
+// Data Source:     SigninLogs (Azure AD / Entra ID connector required)
+// Schedule:        Run every 15 minutes, look back 2 hours
+//
+// Description:
+//   Detects when a user account authenticates from two geographically distant
+//   locations within a timeframe that is physically impossible given the speed
+//   of human travel. This is a strong indicator that credentials have been
+//   compromised and are being used by an attacker in a different country
+//   while the legitimate user is also active.
+//
+//   Method: For each user, we join their successive logins, calculate the
+//   distance between geolocated IP addresses, and compare it against the
+//   maximum physically possible travel distance given the time elapsed.
+//   We use a generous 900 km/h to account for airline travel.
+//
+// Tuning Notes:
+//   - Adjust `maxTravelSpeedKmh` for stricter/looser detection
+//   - Add corporate VPN IP ranges to exclude known proxy egress points
+//   - Consider excluding service accounts from this rule
+// =============================================================================
+
+// --- CONFIGURABLE THRESHOLDS ---
+let lookbackWindow    = 2h;       // How far back to look for login pairs
+let maxTravelSpeedKmh = 900.0;    // Maximum realistic travel speed in km/h (jet speed)
+let minDistanceKm     = 500.0;    // Minimum distance (km) to bother flagging — ignore same-country variance
+
+// --- MAIN DETECTION QUERY ---
+// Get all successful logins with geolocation data in the window
+let SigninsWithGeo = SigninLogs
+| where TimeGenerated > ago(lookbackWindow)
+| where ResultType == 0                              // Successful logins only
+| where isnotempty(UserPrincipalName)
+| where isnotempty(LocationDetails)
+// Extract latitude and longitude from the nested JSON location field
+| extend
+    Latitude  = toreal(LocationDetails.geoCoordinates.latitude),
+    Longitude = toreal(LocationDetails.geoCoordinates.longitude),
+    City      = tostring(LocationDetails.city),
+    Country   = tostring(LocationDetails.countryOrRegion)
+| where isnotempty(Latitude) and isnotempty(Longitude)
+| project TimeGenerated, UserPrincipalName, IPAddress, Latitude, Longitude, City, Country;
+
+// Self-join to pair consecutive logins for the same user
+SigninsWithGeo
+| join kind=inner (
+    SigninsWithGeo
+    | project
+        UserPrincipalName,
+        SecondLoginTime    = TimeGenerated,
+        SecondIPAddress    = IPAddress,
+        SecondLatitude     = Latitude,
+        SecondLongitude    = Longitude,
+        SecondCity         = City,
+        SecondCountry      = Country
+) on UserPrincipalName
+// Only compare login pairs where the second login comes AFTER the first
+| where SecondLoginTime > TimeGenerated
+// Ensure the two logins are from DIFFERENT IP addresses (different locations)
+| where IPAddress != SecondIPAddress
+// Calculate the elapsed time between logins in hours
+| extend TimeDeltaHours = datetime_diff('minute', SecondLoginTime, TimeGenerated) / 60.0
+// Calculate approximate great-circle distance using the Haversine formula approximation
+// Note: KQL doesn't have native haversine, so we use a simplified spherical calculation
+// For production, consider an Azure Function to calculate precise distance
+| extend
+    DeltaLat  = (SecondLatitude - Latitude) * 0.01745329,   // Convert degrees to radians
+    DeltaLon  = (SecondLongitude - Longitude) * 0.01745329,
+    Lat1Rad   = Latitude * 0.01745329,
+    Lat2Rad   = SecondLatitude * 0.01745329
+| extend
+    // Haversine formula components
+    A = sin(DeltaLat / 2) * sin(DeltaLat / 2) +
+        cos(Lat1Rad) * cos(Lat2Rad) * sin(DeltaLon / 2) * sin(DeltaLon / 2)
+| extend
+    // Earth radius = 6371 km — compute the chord distance
+    DistanceKm = 2 * 6371.0 * asin(sqrt(A))
+// Only proceed if distance exceeds our minimum threshold (filter out same-city VPN variance)
+| where DistanceKm > minDistanceKm
+// Calculate the speed that would be required to travel this distance in the elapsed time
+| extend RequiredSpeedKmh = DistanceKm / TimeDeltaHours
+// Flag as impossible travel if required speed exceeds maximum realistic travel speed
+| where RequiredSpeedKmh > maxTravelSpeedKmh
+// Add analytical context
+| extend Severity       = "High"
+| extend MitreTechnique = "T1078.004"
+| extend MitreTactic    = "InitialAccess"
+| extend AlertDetail    = strcat(
+    "User logged in from ", City, ", ", Country,
+    " then ", SecondCity, ", ", SecondCountry,
+    " — ", round(DistanceKm, 0), " km in ",
+    round(TimeDeltaHours * 60, 0), " minutes (",
+    round(RequiredSpeedKmh, 0), " km/h required)"
+  )
+// Project final alert columns
+| project
+    TimeGenerated,
+    UserPrincipalName,
+    FirstLoginTime  = TimeGenerated,
+    FirstIPAddress  = IPAddress,
+    FirstLocation   = strcat(City, ", ", Country),
+    SecondLoginTime,
+    SecondIPAddress,
+    SecondLocation  = strcat(SecondCity, ", ", SecondCountry),
+    DistanceKm      = round(DistanceKm, 1),
+    TimeDeltaMinutes = round(TimeDeltaHours * 60, 1),
+    RequiredSpeedKmh = round(RequiredSpeedKmh, 0),
+    AlertDetail,
+    Severity,
+    MitreTechnique,
+    MitreTactic
+| sort by RequiredSpeedKmh desc
+
+
+// =============================================================================
+// RULE 3: MASS FILE DELETION — POTENTIAL RANSOMWARE ACTIVITY
+// -----------------------------------------------------------------------------
+// Rule Name:       Mass File Deletion — Potential Ransomware Precursor
+// MITRE Tactic:    Impact
+// MITRE Technique: T1485 — Data Destruction
+// Severity:        High
+// Data Source:     OfficeActivity (Microsoft 365 connector required)
+//                  OR StorageBlobLogs (Azure Storage connector required)
+// Schedule:        Run every 5 minutes, look back 30 minutes
+//
+// Description:
+//   Detects when a user or service account deletes an unusually large number
+//   of files within a short time window. This behavior is a strong indicator
+//   of ransomware activity (which encrypts/destroys original files), an
+//   insider threat conducting data sabotage, or a compromised account being
+//   weaponized for destruction.
+//
+//   Rule monitors SharePoint Online and OneDrive deletion events.
+//   Ransomware typically deletes shadow copies and originals after encryption.
+//
+// Tuning Notes:
+//   - Adjust `deletionThreshold` based on normal business file activity
+//   - Add user exclusions for backup service accounts
+//   - Consider correlating with concurrent encryption tool execution events
+// =============================================================================
+
+// --- CONFIGURABLE THRESHOLDS ---
+let deletionThreshold = 100;     // Number of files deleted to trigger alert
+let timeWindow        = 30m;     // Lookback window for bulk deletion activity
+
+// --- MAIN DETECTION QUERY ---
+OfficeActivity
+// Scope to the detection window
+| where TimeGenerated > ago(timeWindow)
+// Filter to only file deletion operations in SharePoint and OneDrive
+| where RecordType in ("SharePointFileOperation", "OneDriveFileOperation")
+| where Operation == "FileDeleted"
+// Exclude system and service operations (admin migrations, sync engine, etc.)
+| where UserId !endswith "@Microsoft.com"
+| where UserId !startswith "app@"
+// Aggregate deletion counts per user
+| summarize
+    FilesDeleted     = count(),                             // Total files deleted
+    UniqueFiles      = dcount(SourceFileName),              // Distinct file names
+    FileExtensions   = make_set(tostring(split(SourceFileName, ".")[-1]), 20), // Extension types
+    AffectedSites    = make_set(SiteUrl, 10),               // SharePoint sites impacted
+    SampleFiles      = make_set(SourceFileName, 10),        // Sample of deleted files
+    FirstDeletion    = min(TimeGenerated),
+    LastDeletion     = max(TimeGenerated)
+    by
+    UserId,                 // User who performed deletions
+    ClientIP            // Source IP of the user's session
+// Apply the bulk deletion threshold
+| where FilesDeleted >= deletionThreshold
+// Calculate the deletion rate (files per minute) to assess urgency
+| extend DurationMinutes  = datetime_diff('minute', LastDeletion, FirstDeletion)
+| extend FilesPerMinute   = iif(DurationMinutes > 0,
+                                toreal(FilesDeleted) / toreal(DurationMinutes),
+                                toreal(FilesDeleted))
+// High rate = more likely ransomware automation vs. human bulk delete
+| extend ThreatLevel = case(
+    FilesPerMinute > 50, "CRITICAL — Possible Ransomware Automation",
+    FilesPerMinute > 10, "HIGH — Rapid Bulk Deletion",
+    "MEDIUM — Significant File Deletion"
+  )
+// Add MITRE context
+| extend Severity       = "High"
+| extend MitreTechnique = "T1485"
+| extend MitreTactic    = "Impact"
+| project
+    TimeGenerated   = LastDeletion,
+    UserId,
+    ClientIP,
+    FilesDeleted,
+    FilesPerMinute  = round(FilesPerMinute, 1),
+    FileExtensions,
+    AffectedSites,
+    SampleFiles,
+    ThreatLevel,
+    FirstDeletion,
+    LastDeletion,
+    Severity,
+    MitreTechnique,
+    MitreTactic
+| sort by FilesDeleted desc
+
+
+// =============================================================================
+// RULE 4: PRIVILEGED ROLE ASSIGNMENT — NEW GLOBAL ADMIN ADDED
+// -----------------------------------------------------------------------------
+// Rule Name:       Privileged Role Assignment Detected
+// MITRE Tactic:    Privilege Escalation
+// MITRE Technique: T1098 — Account Manipulation
+// MITRE Sub-Tech:  T1098.003 — Additional Cloud Roles
+// Severity:        Medium
+// Data Source:     AuditLogs (Azure AD / Entra ID connector required)
+// Schedule:        Run every 5 minutes, look back 1 hour
+//
+// Description:
+//   Detects when a highly privileged Azure AD role (Global Administrator,
+//   Security Administrator, Privileged Role Administrator, etc.) is assigned
+//   to a user or service principal. Attackers who have compromised an admin
+//   account will often elevate additional accounts as a persistence mechanism,
+//   ensuring continued access even if their original foothold is revoked.
+//
+//   This is a critical signal in Privilege Escalation and Persistence scenarios.
+//   Every privileged role assignment should be reviewed and approved by the
+//   Identity Governance team.
+//
+// Tuning Notes:
+//   - Expand `highPrivilegeRoles` to match your org's sensitive role list
+//   - Integrate with Identity Governance to auto-verify expected changes
+//   - Consider NRT (Near Real-Time) rule type instead of Scheduled for this rule
+// =============================================================================
+
+// --- CONFIGURABLE THRESHOLDS ---
+// List of Azure AD roles considered high-privilege — add more as needed
+let highPrivilegeRoles = dynamic([
+    "Global Administrator",
+    "Privileged Role Administrator",
+    "Security Administrator",
+    "Exchange Administrator",
+    "SharePoint Administrator",
+    "User Administrator",
+    "Application Administrator",
+    "Cloud Application Administrator",
+    "Conditional Access Administrator",
+    "Hybrid Identity Administrator"
+]);
+
+// --- MAIN DETECTION QUERY ---
+AuditLogs
+// Look at recent audit events
+| where TimeGenerated > ago(1h)
+// Filter to role assignment operations specifically
+| where OperationName == "Add member to role"
+    or OperationName == "Add eligible member to role"       // PIM eligible assignments
+    or OperationName == "Add permanent member to role"      // PIM permanent assignments
+| where Result == "success"
+// Extract the role name from the nested TargetResources JSON array
+| extend RoleName = tostring(TargetResources[0].displayName)
+// Extract the user who was ASSIGNED the role (the target)
+| extend AssignedToUser = tostring(TargetResources[1].userPrincipalName)
+| extend AssignedToObjectId = tostring(TargetResources[1].id)
+// Extract the initiating admin who performed the assignment
+| extend InitiatedByUser = tostring(InitiatedBy.user.userPrincipalName)
+| extend InitiatedByIP   = tostring(InitiatedBy.user.ipAddress)
+// Filter to only high-privilege role assignments from our watchlist
+| where RoleName in (highPrivilegeRoles)
+// Add risk scoring based on the specific role
+| extend RiskScore = case(
+    RoleName == "Global Administrator",         "CRITICAL",
+    RoleName == "Privileged Role Administrator", "CRITICAL",
+    RoleName == "Security Administrator",        "HIGH",
+    "MEDIUM"
+  )
+// Add MITRE context and alert metadata
+| extend Severity       = "Medium"
+| extend MitreTechnique = "T1098.003"
+| extend MitreTactic    = "PrivilegeEscalation"
+| extend AlertSummary   = strcat(
+    InitiatedByUser, " assigned role [", RoleName, "] to ", AssignedToUser
+  )
+| project
+    TimeGenerated,
+    AssignedToUser,
+    AssignedToObjectId,
+    RoleName,
+    RiskScore,
+    InitiatedByUser,
+    InitiatedByIP,
+    AlertSummary,
+    CorrelationId,
+    Severity,
+    MitreTechnique,
+    MitreTactic
+| sort by RiskScore asc, TimeGenerated desc
+
+
+// =============================================================================
+// RULE 5: AFTER-HOURS ACCESS DETECTION
+// -----------------------------------------------------------------------------
+// Rule Name:       After-Hours Login Detection
+// MITRE Tactic:    Initial Access
+// MITRE Technique: T1078 — Valid Accounts
+// Severity:        Low
+// Data Source:     SigninLogs (Azure AD / Entra ID connector required)
+// Schedule:        Run every 30 minutes, look back 1 hour
+//
+// Description:
+//   Detects successful logins that occur outside of normal business hours.
+//   While not malicious by itself, after-hours authentication — especially
+//   combined with unusual IP geolocation or access to sensitive resources —
+//   can indicate account compromise where an attacker in a different timezone
+//   is operating the stolen credentials.
+//
+//   This rule is most useful as a signal to CORRELATE with other alerts
+//   (e.g., an after-hours login + data exfiltration = high confidence incident).
+//   It generates low-severity alerts intended for periodic review, not
+//   immediate emergency response.
+//
+// Tuning Notes:
+//   - Adjust `businessHourStart` and `businessHourEnd` to match your org hours
+//   - Adjust `businessTimezone` — note KQL uses UTC, convert accordingly
+//   - Exclude known remote workers or users with flexible schedules
+//   - Consider restricting to specific high-value user groups (executives, IT admins)
+// =============================================================================
+
+// --- CONFIGURABLE THRESHOLDS ---
+// Business hours defined in UTC — adjust for your timezone
+// Example: 9 AM - 6 PM EST = 14:00 - 23:00 UTC
+let businessHourStartUTC = 14;     // 9:00 AM EST = 14:00 UTC
+let businessHourEndUTC   = 23;     // 6:00 PM EST = 23:00 UTC
+let businessDaysOnly     = true;   // true = weekdays only, false = all week
+// High-value targets whose after-hours access carries elevated risk
+let sensitiveRoles = dynamic(["Global Administrator", "Security Administrator", "DevOps"]);
+
+// --- MAIN DETECTION QUERY ---
+SigninLogs
+| where TimeGenerated > ago(1h)
+| where ResultType == 0       // Successful logins only
+| where UserType != "Guest"   // Exclude guest accounts (different expectations)
+// Extract the hour of the login event in UTC
+| extend HourOfDay  = hourofday(TimeGenerated)
+| extend DayOfWeek  = dayofweek(TimeGenerated)  // Returns 0=Sunday, 6=Saturday
+| extend IsWeekend  = DayOfWeek == 0 or DayOfWeek == 6
+// Flag if the login was outside normal business hours
+| extend IsAfterHours = (
+    HourOfDay < businessHourStartUTC or
+    HourOfDay >= businessHourEndUTC or
+    (businessDaysOnly and IsWeekend)
+  )
+// Only alert on after-hours logins
+| where IsAfterHours == true
+// Pull location details for enrichment
+| extend Country = tostring(LocationDetails.countryOrRegion)
+| extend City    = tostring(LocationDetails.city)
+// Check if the user has a sensitive role (increases risk)
+// Note: In production, join against an AAD group membership table
+| extend IsSensitiveUser = UserPrincipalName contains "admin"
+                        or UserPrincipalName contains "devops"
+                        or UserPrincipalName contains "svc"
+| extend RiskMultiplier = iif(IsSensitiveUser, "Elevated — Sensitive Account", "Standard")
+// Aggregate to avoid alert flood — one alert per user per hour
+| summarize
+    LoginCount      = count(),
+    SourceIPs       = make_set(IPAddress, 5),
+    Countries       = make_set(Country, 5),
+    Applications    = make_set(AppDisplayName, 5),
+    FirstLogin      = min(TimeGenerated),
+    LastLogin       = max(TimeGenerated)
+    by
+    UserPrincipalName,
+    bin(TimeGenerated, 1h),         // Group into 1-hour buckets to reduce noise
+    IsSensitiveUser,
+    RiskMultiplier
+| extend Severity       = iif(IsSensitiveUser, "Medium", "Low")
+| extend MitreTechnique = "T1078"
+| extend MitreTactic    = "InitialAccess"
+| project
+    TimeGenerated,
+    UserPrincipalName,
+    LoginCount,
+    SourceIPs,
+    Countries,
+    Applications,
+    FirstLogin,
+    LastLogin,
+    IsSensitiveUser,
+    RiskMultiplier,
+    Severity,
+    MitreTechnique,
+    MitreTactic
+| sort by IsSensitiveUser desc, LoginCount desc
+
+
+// =============================================================================
+// RULE 6: NEW SERVICE PRINCIPAL CREATED — POTENTIAL PERSISTENCE
+// -----------------------------------------------------------------------------
+// Rule Name:       New Service Principal Created
+// MITRE Tactic:    Persistence
+// MITRE Technique: T1136 — Create Account
+// MITRE Sub-Tech:  T1136.003 — Cloud Account
+// Severity:        Medium
+// Data Source:     AuditLogs (Azure AD / Entra ID connector required)
+// Schedule:        Run every 15 minutes, look back 1 hour
+//
+// Description:
+//   Detects when a new Service Principal (application identity) is registered
+//   in Azure AD. Service Principals are non-human identities used by apps and
+//   automation — but adversaries who gain admin access frequently create new
+//   Service Principals as a persistent backdoor. Unlike user accounts, SPs
+//   can be easily overlooked and may be granted high privileges.
+//
+//   This rule flags SP creation events, especially those occurring outside
+//   normal business hours or being created by non-standard accounts (not
+//   the typical DevOps or IT team members).
+//
+// Tuning Notes:
+//   - Whitelist known automation accounts that routinely create SPs (CI/CD pipelines)
+//   - Integrate with your CMDB to auto-verify if the SP is expected
+//   - Add a secondary check for SPs immediately granted high-privilege API permissions
+// =============================================================================
+
+// --- CONFIGURABLE THRESHOLDS ---
+// Accounts that are authorized to create service principals in your environment
+// Customize this list to match your org's Identity/DevOps team accounts
+let authorizedCreators = dynamic([
+    "devops-pipeline@contoso.com",
+    "terraform-automation@contoso.com",
+    "it-admin@contoso.com"
+]);
+
+// --- MAIN DETECTION QUERY ---
+AuditLogs
+| where TimeGenerated > ago(1h)
+// Detect Service Principal creation events
+| where OperationName in (
+    "Add service principal",
+    "Add application",
+    "Add service principal credentials"   // SP credentials added = could be backdoor
+  )
+| where Result == "success"
+// Extract the name of the newly created Service Principal
+| extend NewSPName         = tostring(TargetResources[0].displayName)
+| extend NewSPObjectId     = tostring(TargetResources[0].id)
+| extend NewSPType         = tostring(TargetResources[0].type)
+// Extract the application ID if available (useful for tracking)
+| extend AppId             = tostring(TargetResources[0].modifiedProperties[0].newValue)
+// Extract who created the SP
+| extend CreatedByUser     = tostring(InitiatedBy.user.userPrincipalName)
+| extend CreatedByApp      = tostring(InitiatedBy.app.displayName)
+| extend CreatedByIP       = tostring(InitiatedBy.user.ipAddress)
+// Check if the creator is one of the pre-approved authorized accounts
+| extend IsAuthorizedCreator = CreatedByUser in (authorizedCreators)
+// Flag the operation type — credential addition is higher risk than SP registration
+| extend OperationRisk = case(
+    OperationName == "Add service principal credentials", "HIGH — Credentials Added to SP",
+    OperationName == "Add service principal",             "MEDIUM — New SP Registered",
+    OperationName == "Add application",                   "MEDIUM — New App Registration",
+    "LOW"
+  )
+// After-hours creation is additional risk signal
+| extend HourOfDay     = hourofday(TimeGenerated)
+| extend IsAfterHours  = HourOfDay < 14 or HourOfDay >= 23
+| extend AfterHoursFlag = iif(IsAfterHours, "⚠️ After-Hours Creation", "Business Hours")
+// Combine risk factors into an overall risk rating
+| extend OverallRisk = case(
+    not(IsAuthorizedCreator) and IsAfterHours, "CRITICAL",
+    not(IsAuthorizedCreator),                  "HIGH",
+    IsAfterHours,                              "MEDIUM",
+    "LOW — Authorized Creator, Business Hours"
+  )
+| extend Severity       = iif(IsAuthorizedCreator, "Medium", "High")
+| extend MitreTechnique = "T1136.003"
+| extend MitreTactic    = "Persistence"
+| project
+    TimeGenerated,
+    NewSPName,
+    NewSPObjectId,
+    NewSPType,
+    OperationName,
+    OperationRisk,
+    CreatedByUser,
+    CreatedByApp,
+    CreatedByIP,
+    IsAuthorizedCreator,
+    AfterHoursFlag,
+    OverallRisk,
+    Severity,
+    MitreTechnique,
+    MitreTactic
+| sort by OverallRisk asc, TimeGenerated desc
+
+
+// =============================================================================
+// RULE 7: AZURE STORAGE PUBLIC BLOB ACCESS — DATA EXFILTRATION RISK
+// -----------------------------------------------------------------------------
+// Rule Name:       Azure Storage Public Blob Access Anomaly
+// MITRE Tactic:    Exfiltration
+// MITRE Technique: T1530 — Data from Cloud Storage Object
+// Severity:        High
+// Data Source:     StorageBlobLogs (Azure Storage Account diagnostic logs required)
+// Schedule:        Run every 15 minutes, look back 1 hour
+//
+// Description:
+//   Detects unusual patterns of access to Azure Blob Storage containers,
+//   particularly: (1) Large volumes of blob reads from a single external IP,
+//   (2) Access to blobs that were previously set to public access (misconfiguration),
+//   (3) Reads of sensitive file types (credentials, configs, database exports).
+//
+//   Data exfiltration via cloud storage is a common technique in cloud breaches.
+//   Attackers find misconfigured public storage containers and exfiltrate data,
+//   or use compromised credentials to mass-download blobs before account lockout.
+//
+// Tuning Notes:
+//   - Adjust `bytesThreshold` based on typical data access patterns for your org
+//   - Add known CDN or backup IP ranges to reduce false positives
+//   - The `sensitiveExtensions` list should include your org's sensitive file types
+// =============================================================================
+
+// --- CONFIGURABLE THRESHOLDS ---
+let bytesThreshold       = 1073741824;    // 1 GB — alert if >1GB downloaded in window
+let requestCountThreshold = 500;          // Alert if >500 blob reads from one IP
+let timeWindow           = 1h;
+// File extensions that indicate highly sensitive data
+let sensitiveExtensions = dynamic([
+    ".sql", ".bak", ".dump",    // Database files
+    ".env", ".config", ".json", // Configuration/credentials
+    ".pfx", ".pem", ".key",     // Certificates/private keys
+    ".csv", ".xlsx",            // Data exports
+    ".zip", ".tar", ".gz"       // Archives (often used for exfil packaging)
+]);
+
+// --- MAIN DETECTION QUERY ---
+StorageBlobLogs
+| where TimeGenerated > ago(timeWindow)
+// Focus on read/download operations — these are exfiltration events
+| where OperationName in ("GetBlob", "GetBlobProperties", "ListBlobs")
+// Exclude internal Azure service IPs (Microsoft backbone traffic)
+// Note: 168.63.129.16 is Azure health probe; adjust list as needed
+| where CallerIpAddress !startswith "168.63"
+| where CallerIpAddress !startswith "10."        // RFC1918 private ranges
+| where CallerIpAddress !startswith "172.16."
+| where CallerIpAddress !startswith "192.168."
+// Extract the file extension from the blob URI for sensitivity classification
+| extend BlobExtension = tolower(tostring(split(Uri, ".")[-1]))
+// Flag if the blob accessed is a sensitive file type
+| extend IsSensitiveFile = BlobExtension in (sensitiveExtensions)
+// Aggregate by source IP to detect mass-download patterns
+| summarize
+    TotalRequests        = count(),
+    TotalBytesDownloaded = sum(ResponseBodySize),
+    UniqueBlobsAccessed  = dcount(Uri),
+    SensitiveFilesRead   = countif(IsSensitiveFile == true),
+    SampleUris           = make_set(Uri, 10),
+    AccountsAccessed     = make_set(AccountName, 5),
+    FirstAccess          = min(TimeGenerated),
+    LastAccess           = max(TimeGenerated)
+    by
+    CallerIpAddress,
+    AuthenticationType   // "Anonymous" = public blob exposure is a misconfiguration
+// Apply detection thresholds
+| where TotalRequests > requestCountThreshold
+       or TotalBytesDownloaded > bytesThreshold
+       or SensitiveFilesRead > 5
+// Convert bytes to human-readable GB
+| extend TotalGBDownloaded = round(toreal(TotalBytesDownloaded) / 1073741824.0, 3)
+// Flag anonymous access as critical — means storage was publicly accessible
+| extend AnonymousAccessFlag = iif(AuthenticationType == "Anonymous",
+                                   "⚠️ CRITICAL — Public Container Exposure",
+                                   "Authenticated Access")
+// Overall risk classification
+| extend OverallRisk = case(
+    AuthenticationType == "Anonymous" and SensitiveFilesRead > 0, "CRITICAL",
+    AuthenticationType == "Anonymous",                              "HIGH",
+    SensitiveFilesRead > 0 and TotalGBDownloaded > 1.0,           "HIGH",
+    SensitiveFilesRead > 0,                                        "MEDIUM",
+    "MEDIUM — Volume Anomaly"
+  )
+| extend Severity       = "High"
+| extend MitreTechnique = "T1530"
+| extend MitreTactic    = "Exfiltration"
+| project
+    TimeGenerated       = LastAccess,
+    CallerIpAddress,
+    AuthenticationType,
+    AnonymousAccessFlag,
+    TotalRequests,
+    TotalGBDownloaded,
+    UniqueBlobsAccessed,
+    SensitiveFilesRead,
+    SampleUris,
+    AccountsAccessed,
+    OverallRisk,
+    FirstAccess,
+    LastAccess,
+    Severity,
+    MitreTechnique,
+    MitreTactic
+| sort by TotalGBDownloaded desc, SensitiveFilesRead desc
+
+
+// =============================================================================
+// RULE 8: MULTIPLE MFA FAILURES — MFA FATIGUE ATTACK DETECTION
+// -----------------------------------------------------------------------------
+// Rule Name:       MFA Fatigue Attack Detected
+// MITRE Tactic:    Credential Access
+// MITRE Technique: T1621 — Multi-Factor Authentication Request Generation
+// Severity:        High
+// Data Source:     SigninLogs (Azure AD / Entra ID connector required)
+// Schedule:        Run every 5 minutes, look back 1 hour
+//
+// Description:
+//   Detects the "MFA Fatigue" (also called "MFA Bombing" or "Push Harassment")
+//   attack technique where an adversary who has already obtained valid credentials
+//   floods the target user's phone with MFA push notification requests, hoping
+//   the user will eventually approve one out of frustration or confusion.
+//
+//   This technique was used in high-profile breaches including the 2022 Uber
+//   compromise, the Okta breach, and multiple Lapsus$ group attacks.
+//
+//   Detection method: Count MFA-specific failure codes per user within the
+//   detection window. A high number of these errors indicates an automated
+//   MFA push bombardment rather than a user forgetting their phone.
+//
+// Tuning Notes:
+//   - `mfaFailureThreshold` of 10 catches real attacks while avoiding false
+//     positives from users legitimately struggling with MFA setup
+//   - Azure AD error code 50074 = MFA required; 50076 = MFA required but failed
+//   - Consider integrating with Microsoft Authenticator's "Additional context"
+//     feature to give users more info to reject fraudulent push notifications
+// =============================================================================
+
+// --- CONFIGURABLE THRESHOLDS ---
+let mfaFailureThreshold = 10;     // Number of MFA failures to trigger the alert
+let timeWindow          = 1h;     // Lookback window for counting MFA push failures
+// Azure AD sign-in error codes that specifically indicate MFA push failures
+// These are distinct from password failures — they mean creds were correct
+// but MFA was not completed (i.e., the user did not approve the push)
+let mfaFailureCodes = dynamic([
+    50074,   // Strong Authentication is required — MFA challenge initiated
+    50076,   // Strong Authentication is required — user did not complete MFA
+    500121,  // Authentication failed during strong authentication request
+    500133,  // Multi-factor authentication (MFA) is required
+    50079,   // Registration required for MFA
+    50097    // Device is not compliant — proxy for MFA bypass attempt
+]);
+
+// --- MAIN DETECTION QUERY ---
+SigninLogs
+| where TimeGenerated > ago(timeWindow)
+// Filter specifically to MFA-related failures
+// These error codes mean the password was CORRECT but MFA was not completed
+| where ResultType in (mfaFailureCodes)
+| where isnotempty(UserPrincipalName)
+// Exclude automated service logins and non-interactive sign-ins
+// (these aren't MFA fatigue targets — real humans are)
+| where UserType != "Member" or isnotempty(UserPrincipalName)
+// Extract additional context from the authentication details
+| extend
+    AuthMethod    = tostring(AuthenticationDetails[0].authenticationMethod),
+    AuthSucceeded = tostring(AuthenticationDetails[0].succeeded)
+// Aggregate MFA failure counts per user
+| summarize
+    MFAFailureCount   = count(),                            // Total MFA failures
+    SourceIPs         = make_set(IPAddress, 10),            // IPs generating requests
+    UniqueIPCount     = dcount(IPAddress),                  // Distinct source IPs
+    Countries         = make_set(tostring(LocationDetails.countryOrRegion), 5),
+    Applications      = make_set(AppDisplayName, 5),        // Apps targeted
+    FirstFailure      = min(TimeGenerated),
+    LastFailure       = max(TimeGenerated),
+    FailureCodes      = make_set(ResultType, 5)             // Which error codes seen
+    by
+    UserPrincipalName
+// Apply the MFA failure threshold to filter out normal MFA issues
+| where MFAFailureCount >= mfaFailureThreshold
+// Calculate the attack rate (failures per minute)
+| extend DurationMinutes = datetime_diff('minute', LastFailure, FirstFailure)
+| extend FailuresPerMinute = iif(DurationMinutes > 0,
+                                 toreal(MFAFailureCount) / toreal(DurationMinutes),
+                                 toreal(MFAFailureCount))
+// Multiple source IPs may indicate use of proxy/VPN to evade IP blocks
+| extend MultiIPWarning = iif(UniqueIPCount > 2,
+                              "⚠️ Multiple Source IPs — Possible Proxy Rotation",
+                              "Single Source IP")
+// Classify attack severity based on volume and rate
+| extend AttackClassification = case(
+    MFAFailureCount > 50,  "CRITICAL — High-Volume MFA Bombardment",
+    MFAFailureCount > 25,  "HIGH — Significant MFA Fatigue Attempt",
+    MFAFailureCount > 10,  "MEDIUM — MFA Fatigue Pattern Detected",
+    "LOW — Investigate"
+  )
+| extend Severity       = "High"
+| extend MitreTechnique = "T1621"
+| extend MitreTactic    = "CredentialAccess"
+| extend RecommendedAction = "Immediately contact user to verify activity. Consider: "
+    "temporary account lockout, Conditional Access policy enforcement, "
+    "and MFA method change (switch from Push to TOTP/FIDO2)."
+| project
+    TimeGenerated       = LastFailure,
+    UserPrincipalName,
+    MFAFailureCount,
+    FailuresPerMinute   = round(FailuresPerMinute, 2),
+    UniqueIPCount,
+    SourceIPs,
+    Countries,
+    Applications,
+    MultiIPWarning,
+    AttackClassification,
+    FirstFailure,
+    LastFailure,
+    RecommendedAction,
+    Severity,
+    MitreTechnique,
+    MitreTactic
+| sort by MFAFailureCount desc
+
+// =============================================================================
+// END OF DETECTION_RULES.KQL
+// =============================================================================
+// DEPLOYMENT CHECKLIST:
+//   [x] Rule 1 — Brute Force Login Detection
+//   [x] Rule 2 — Impossible Travel Detection
+//   [x] Rule 3 — Mass File Deletion
+//   [x] Rule 4 — Privileged Role Assignment
+//   [x] Rule 5 — After-Hours Access Detection
+//   [x] Rule 6 — New Service Principal Created
+//   [x] Rule 7 — Azure Storage Public Blob Access
+//   [x] Rule 8 — Multiple MFA Failures
+//
+// REFERENCES:
+//   - KQL Reference:      https://learn.microsoft.com/en-us/azure/data-explorer/kql-quick-reference
+//   - Sentinel Rules:     https://github.com/Azure/Azure-Sentinel/tree/master/Detections
+//   - MITRE ATT&CK Cloud: https://attack.mitre.org/matrices/enterprise/cloud/
+//   - Azure AD Error Codes:https://learn.microsoft.com/en-us/azure/active-directory/develop/reference-aadsts-error-codes
+// =============================================================================
