@@ -1,7 +1,7 @@
 // =============================================================================
 // FILE: detection_rules.kql
 // PROJECT: CyberZag Azure Security Portfolio — Lab 02
-// DESCRIPTION: 8 Production-Quality KQL Detection Rules for Microsoft Sentinel
+// DESCRIPTION: 8 educational KQL detection examples for Microsoft Sentinel review and lab validation
 // AUTHOR: CyberZag
 // LAST UPDATED: August 2026
 //
@@ -651,9 +651,7 @@ StorageBlobLogs
 | where TimeGenerated > ago(timeWindow)
 // Focus on read/download operations — these are exfiltration events
 | where OperationName in ("GetBlob", "GetBlobProperties", "ListBlobs")
-// Exclude internal Azure service IPs (Microsoft backbone traffic)
-// Note: 168.63.129.16 is Azure health probe; adjust list as needed
-| where CallerIpAddress !startswith "168.63"
+// Exclude internal address ranges. Handle Azure service traffic with an environment-specific, documented allowlist.
 | where CallerIpAddress !startswith "10."        // RFC1918 private ranges
 | where CallerIpAddress !startswith "172.16."
 | where CallerIpAddress !startswith "192.168."
@@ -833,15 +831,15 @@ SigninLogs
 // =============================================================================
 // END OF DETECTION_RULES.KQL
 // =============================================================================
-// DEPLOYMENT CHECKLIST:
-//   [x] Rule 1 — Brute Force Login Detection
-//   [x] Rule 2 — Impossible Travel Detection
-//   [x] Rule 3 — Mass File Deletion
-//   [x] Rule 4 — Privileged Role Assignment
-//   [x] Rule 5 — After-Hours Access Detection
-//   [x] Rule 6 — New Service Principal Created
-//   [x] Rule 7 — Azure Storage Public Blob Access
-//   [x] Rule 8 — Multiple MFA Failures
+// LAB VALIDATION CHECKLIST (complete only after testing in an authorized tenant):
+//   [ ] Rule 1 — Brute Force Login Detection reviewed and tested
+//   [ ] Rule 2 — Impossible Travel Detection reviewed and tested
+//   [ ] Rule 3 — Mass File Deletion reviewed and tested
+//   [ ] Rule 4 — Privileged Role Assignment reviewed and tested
+//   [ ] Rule 5 — After-Hours Access Detection reviewed and tested
+//   [ ] Rule 6 — New Service Principal Created reviewed and tested
+//   [ ] Rule 7 — Azure Storage Public Blob Access reviewed and tested
+//   [ ] Rule 8 — Multiple MFA Failures reviewed and tested
 //
 // REFERENCES:
 //   - KQL Reference:      https://learn.microsoft.com/en-us/azure/data-explorer/kql-quick-reference

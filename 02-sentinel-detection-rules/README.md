@@ -9,7 +9,7 @@
 
 ## 🎯 Objective
 
-Design, write, and deploy **8 production-quality KQL detection rules** in Microsoft Sentinel to identify active threats across an Azure environment. Each rule targets a specific attacker technique mapped to the MITRE ATT&CK framework — covering brute force attacks, ransomware precursors, identity-based threats, MFA fatigue, and data exfiltration signals.
+Review and adapt **8 educational KQL detection examples** for Microsoft Sentinel. Each example is mapped to a relevant MITRE ATT&CK technique and covers brute force, ransomware precursors, identity-based threats, MFA fatigue, or data-exfiltration signals. These examples require testing and tuning in an authorized tenant before operational use.
 
 By the end of this lab, you will understand how a Security Operations Center (SOC) engineer translates threat intelligence into actionable Sentinel analytics rules that automatically generate alerts and incidents.
 
@@ -127,7 +127,7 @@ By the end of this lab, you will understand how a Security Operations Center (SO
 3. Click **Add Microsoft Sentinel**
 4. Wait ~2 minutes for provisioning
 
-> 📸 **Screenshot Description:** The Azure Portal showing the Sentinel overview blade with a newly created workspace. The left sidebar displays navigation items: General, Threat Management, Content Management, and Configuration. The workspace shows 0 incidents and 0 alerts in the summary cards at the top.
+> **Document your result:** Capture a sanitized screenshot of the Sentinel overview after you create a lab workspace; do not claim this repository includes one unless you add it.
 
 ---
 
@@ -148,7 +148,7 @@ Navigate to **Sentinel → Configuration → Data Connectors** and enable:
 3. Follow the **Prerequisites** section
 4. Click **Connect**
 
-> 📸 **Screenshot Description:** The Data Connectors gallery showing the Azure Active Directory connector selected. The connector details panel on the right shows "Connected" status with a green checkmark, data received graph showing ingestion over the last 14 days, and the "Instructions" tab with configuration steps completed.
+> **Document your result:** Record which connectors you enabled and show only sanitized, authorized evidence from your own lab.
 
 ---
 
@@ -171,7 +171,7 @@ AuditLogs
 | count
 ```
 
-> 📸 **Screenshot Description:** The Sentinel Logs query window showing the KQL editor with the timechart query run. The results panel below displays a line chart showing log ingestion volume over the past hour — a steady stream of ~120 events per 5-minute bucket, confirming SigninLogs are flowing correctly.
+> **Document your result:** Save the query and a redacted result only after your lab receives data; no ingestion result is asserted by this repository.
 
 ---
 
@@ -204,7 +204,7 @@ For each rule in `detection_rules.kql`:
 - Review all settings
 - Click **Save**
 
-> 📸 **Screenshot Description:** The Analytics Rule wizard showing the "Set Rule Logic" tab. The KQL editor contains the Brute Force Login Detection query. Below the editor, the "Results simulation" panel shows a preview graph of when this rule would have triggered over the past 14 days — showing 3 spikes where the rule would have fired, corresponding to dates with high failed login volumes.
+> **Document your result:** After adapting a rule to your schema, retain a redacted validation result and note the threshold and false-positive review.
 
 ---
 
@@ -242,7 +242,7 @@ for ($i = 1; $i -le 15; $i++) {
 Write-Host "`n✅ 15 failed login attempts generated. Check Sentinel in ~5 minutes." -ForegroundColor Green
 ```
 
-> 📸 **Screenshot Description:** PowerShell terminal showing the script executing. Each line prints "Attempt X failed (expected) — generating SigninLog entry" in yellow. After all 15 attempts, the green success message appears. A second window shows the Azure Portal Sentinel Incidents blade with a new "High" severity incident titled "Brute Force Login Detected — 192.168.1.100" that appeared 6 minutes after the script ran.
+> **Document your result:** Test only in an authorized lab, then record the method, expected alert, and actual result. This repository does not include evidence of a triggered incident.
 
 ---
 
@@ -257,7 +257,7 @@ Write-Host "`n✅ 15 failed login attempts generated. Check Sentinel in ~5 minut
 4. Click **Investigate** to open the **Investigation Graph**
 5. The graph shows relationships between: `User → IP → Alerts → Timeline`
 
-> 📸 **Screenshot Description:** The Sentinel Investigation Graph for the Brute Force incident. A visual node-link diagram shows a central IP address node (192.168.1.100) connected to 15 alert nodes. The IP node is also linked to a "User" entity node labeled with the target account. On the right panel, IP enrichment data shows the IP geolocated to "Eastern Europe" with a threat intelligence match flagged in red.
+> **Document your result:** Capture an appropriately redacted investigation view only after you investigate an alert in your authorized lab.
 
 ---
 
@@ -274,7 +274,7 @@ In each Analytics Rule, configure **Entity Mapping** to auto-extract IOCs:
 
 This enables Sentinel to automatically build entity timelines and enrich incidents with threat intelligence from Microsoft Defender Threat Intelligence (MDTI).
 
-> 📸 **Screenshot Description:** The Analytics Rule editor showing the "Entity mapping" section expanded. Three entity mappings are configured: Account mapped to UserPrincipalName, IP mapped to IPAddress, and Host mapped to DeviceName. Each mapping has a green checkmark indicating valid field names found in the query results schema.
+> **Document your result:** Confirm entity mappings against your own query output; field availability varies by connector and table.
 
 ---
 
@@ -325,7 +325,7 @@ Time Generated:  2024-11-15T14:32:07Z
 
 Entities:
   - Account:     john.smith@contoso.com
-  - IP Address:  185.220.101.47
+  - IP Address:  203.0.113.47
   - Country:     RU (Russia)
 
 Evidence:
@@ -427,7 +427,7 @@ Security teams use these KQL rules as the **detection validation layer** during 
 | File | Description |
 |---|---|
 | `README.md` | This lab write-up |
-| `detection_rules.kql` | All 8 production KQL detection rules |
+| `detection_rules.kql` | Eight educational KQL detection examples to review and tune |
 
 ---
 

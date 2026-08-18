@@ -218,7 +218,7 @@ MOCK_EVENTS = [
         "resource_group": "prod-rg",
         "subscription_id": "abc123-sub-id",
         "correlation_id": "corr-001-aaa",
-        "ip_address": "185.220.101.47",    # Tor exit node range (suspicious)
+        "ip_address": "203.0.113.47",    # Reserved documentation address used as suspicious sample data
     },
     {
         "timestamp": "2026-08-11T02:47:19Z",
@@ -229,7 +229,7 @@ MOCK_EVENTS = [
         "resource_group": "prod-rg",
         "subscription_id": "abc123-sub-id",
         "correlation_id": "corr-001-bbb",
-        "ip_address": "185.220.101.47",
+        "ip_address": "203.0.113.47",
     },
     {
         "timestamp": "2026-08-11T03:02:55Z",
@@ -240,7 +240,7 @@ MOCK_EVENTS = [
         "resource_group": "backup-rg",
         "subscription_id": "abc123-sub-id",
         "correlation_id": "corr-001-ccc",
-        "ip_address": "185.220.101.47",
+        "ip_address": "203.0.113.47",
     },
     {
         "timestamp": "2026-08-10T14:32:01Z",
@@ -262,7 +262,7 @@ MOCK_EVENTS = [
         "resource_group": "",
         "subscription_id": "abc123-sub-id",
         "correlation_id": "corr-003-eee",
-        "ip_address": "20.36.45.12",
+        "ip_address": "198.51.100.12",
     },
     {
         "timestamp": "2026-08-10T08:55:14Z",
