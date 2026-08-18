@@ -1,0 +1,7 @@
+# Python bytecode and local virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+
+# Locally generated auditor reports
+report.json
