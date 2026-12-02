@@ -188,7 +188,7 @@ $env:AZURE_SUBSCRIPTION_ID = "<subscriptionId>"
 
 ### Step 3 — Run in Demo Mode (No Azure Required)
 
-Use the `--mock` flag to see realistic sample output without connecting to Azure. Perfect for understanding the tool before live deployment.
+Use the `--mock` flag to see realistic sample output without connecting to Azure.
 
 ```bash
 python activity_log_analyzer.py --mock
@@ -203,9 +203,9 @@ python activity_log_analyzer.py --subscription-id <YOUR_SUBSCRIPTION_ID>
 # Analyze the last 30 days
 python activity_log_analyzer.py --subscription-id <YOUR_SUBSCRIPTION_ID> --days 30
 
-# Filter to a specific resource group
+# Example only: filter to one resource group
 python activity_log_analyzer.py --subscription-id <YOUR_SUBSCRIPTION_ID> \
-  --resource-group "production-rg" --days 14
+  --resource-group "<EXAMPLE_RESOURCE_GROUP>" --days 14
 ```
 
 ### Step 5 — Review Outputs
@@ -380,34 +380,6 @@ The JSON export is structured for direct ingestion into:
 ```
 
 > **Color key (terminal):** RED = CRITICAL | YELLOW = WARNING | GREEN = INFO/Success
-
----
-
-## 🌐 Real-World Application
-
-### How IR Teams Use Azure Activity Logs
-
-During a cloud incident response engagement, Activity Logs are among the **first artifacts** an IR team pulls. Here is how they map to real-world investigation phases:
-
-**Phase 1 — Initial Triage (0 to 2 hours)**
-
-The IR team receives an alert. They immediately pull the last 24-72 hours of Activity Logs, filtering by the suspected compromised identity. This script automates what would otherwise take 30-60 minutes of manual portal navigation.
-
-**Phase 2 — Threat Actor Timeline Reconstruction**
-
-The `--days` flag allows investigators to expand the window. Finding the *first* suspicious action often reveals the initial access vector. In the sample output above, the `unknown-svc` account performed a privilege escalation at 02:13 UTC, followed by disabling diagnostic logging 34 minutes later, then deleted a resource group 15 minutes after that — a textbook **three-stage attack sequence**.
-
-**Phase 3 — Evidence Collection and Preservation**
-
-The JSON export creates an **evidence artifact** that can be timestamped, hashed, and handed to legal or compliance teams. The HTML report is attached to ticketing systems (ServiceNow, JIRA) for stakeholder communication.
-
-**Phase 4 — Detection Rule Development**
-
-Findings from this script feed directly into **Microsoft Sentinel KQL rules** or **Microsoft Defender for Cloud** custom alerts to prevent recurrence.
-
-### Real Case Context
-
-In the **SolarWinds supply chain attack (2020)**, threat actors used compromised service accounts to modify Azure AD settings and elevate privileges — activity that would appear in Azure Activity Logs. Organizations with proper Activity Log monitoring detected anomalous role assignments significantly faster than those without.
 
 ---
 

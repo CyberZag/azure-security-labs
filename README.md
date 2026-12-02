@@ -4,13 +4,12 @@
 ![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![KQL](https://img.shields.io/badge/KQL-Sentinel-purple?style=for-the-badge&logo=microsoftazure&logoColor=white)
 ![MITRE ATT&CK](https://img.shields.io/badge/MITRE%20ATT%26CK-Mapped-red?style=for-the-badge)
-![Security](https://img.shields.io/badge/Cloud%20Security-SOC%20Ready-green?style=for-the-badge)
 
 ---
 
 ## 🎯 Objective
 
-Hands-on Azure cloud security labs simulating real SOC analyst and cloud security engineer workflows. Each lab produces working tools, KQL rules, and documented findings mapped to **MITRE ATT&CK®**.
+Lab exercises in Python and KQL on Azure and Microsoft Entra ID security topics. The tools run in a mock mode on fictional data (contoso.com). They have not been run against a production tenant. This is lab work, not professional SOC or cloud-security experience.
 
 ---
 
@@ -18,9 +17,9 @@ Hands-on Azure cloud security labs simulating real SOC analyst and cloud securit
 
 | # | Lab Title | Difficulty | Tools Used | MITRE Techniques | Status |
 |---|-----------|------------|------------|------------------|--------|
-| 01 | [Entra ID Security Auditor](./01-entra-id-audit/) | 🟡 Intermediate | Python, Microsoft Graph API | T1078 · T1136 | ✅ Complete |
-| 02 | [Sentinel Detection Rules](./02-sentinel-detection-rules/) | 🟡 Intermediate | KQL, Microsoft Sentinel | T1110 · T1539 | ✅ Complete |
-| 03 | [Activity Log Analyzer](./03-activity-log-analyzer/) | 🟡 Intermediate | Python, Azure SDK | T1562 · T1485 | ✅ Complete |
+| 01 | [Entra ID Security Auditor](./01-entra-id-audit/) | 🟡 Intermediate | Python, Microsoft Graph API | T1078 · T1136 | Written, mock mode only |
+| 02 | [Sentinel Detection Rules](./02-sentinel-detection-rules/) | 🟡 Intermediate | KQL, Microsoft Sentinel | T1110 · T1539 | Written, mock mode only |
+| 03 | [Activity Log Analyzer](./03-activity-log-analyzer/) | 🟡 Intermediate | Python, Azure SDK | T1562 · T1485 | Written, mock mode only |
 
 ### MITRE ATT&CK Technique Reference
 
@@ -43,13 +42,7 @@ Hands-on Azure cloud security labs simulating real SOC analyst and cloud securit
 
 ---
 
-## 🏗️ Real-World SOC Analyst Mapping
-
-| Lab | Real-World SOC Task | Job Role |
-|-----|---------------------|----------|
-| Lab 01 | Privileged access review | Identity Security Analyst |
-| Lab 02 | Writing & tuning detection rules | Detection Engineer |
-| Lab 03 | Investigating suspicious activity | Tier 2 SOC Analyst |
+What each lab practises: Lab 01 reviewing privileged access, Lab 02 writing and tuning KQL detections, Lab 03 reading an activity log for suspicious changes.
 
 ---
 
